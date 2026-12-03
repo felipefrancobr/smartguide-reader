@@ -110,6 +110,23 @@ final class CGMProtocolTests: XCTestCase {
         XCTAssertFalse(f.multipleBondSupported)
     }
 
+    func testActivationCommands() throws {
+        XCTAssertEqual(CGMCommand.socpStartSession, bytes("1A 5C B0"))
+        // Mesmo formato que o app oficial gravou no sensor da captura.
+        let d = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-10-13T08:55:05Z"))
+        XCTAssertEqual(CGMCommand.sessionStartTimeWrite(d), sessionStart)
+        let r = try XCTUnwrap(SOCPResponse(bytes("1C 1A 01")))
+        XCTAssertTrue(r.success)
+        XCTAssertEqual(r.requestOpcode, 0x1A)
+    }
+
+    func testNeverActivatedSensorStartIsImplausible() throws {
+        let s = try parseSessionStartTime(withCRC([0, 0, 0, 0, 0, 0, 0, 0x00, 0xFF]))
+        XCTAssertFalse(isPlausibleSessionStart(s.utc))
+        XCTAssertTrue(isPlausibleSessionStart(try parseSessionStartTime(sessionStart).utc))
+        XCTAssertTrue(SensorAnnunciation(bits: 0x0100).timeSyncRequired)
+    }
+
     func testRACPCommands() {
         XCTAssertEqual(CGMCommand.racpReport(fromOffset: 0x2870), [0x01, 0x03, 0x01, 0x70, 0x28])
         XCTAssertEqual(RACPResponse([0x06, 0x00, 0x01, 0x01]), .success)
