@@ -9,6 +9,7 @@ struct ContentView: View {
     @EnvironmentObject var sensor: SensorManager
     @State private var hours: Double = 6
     @State private var showLog = false
+    @State private var confirmActivation = false
 
     var body: some View {
         NavigationStack {
@@ -116,6 +117,21 @@ struct ContentView: View {
         if let st = sensor.lastStatus, st.hasProblem {
             Label(st.descriptions.joined(separator: ", "), systemImage: "exclamationmark.triangle")
                 .foregroundStyle(.orange)
+        }
+        if sensor.needsActivation && sensor.state == .connected {
+            Button {
+                confirmActivation = true
+            } label: {
+                Label(sensor.activating ? "Ativando…" : "Ativar sensor (iniciar 14 dias)",
+                      systemImage: "play.circle.fill")
+            }
+            .disabled(sensor.activating)
+            .confirmationDialog("Ativar o sensor agora?", isPresented: $confirmActivation, titleVisibility: .visible) {
+                Button("Ativar") { sensor.activateSensor() }
+                Button("Cancelar", role: .cancel) {}
+            } message: {
+                Text("Inicia a sessão de 14 dias e grava a hora atual no sensor, como faz o app oficial. Depois vem 1 h de aquecimento antes das primeiras leituras.")
+            }
         }
         Button("Parear sensor novo") { sensor.pairNewSensor() }
         Button("Baixar histórico do sensor (8 h)") { sensor.downloadHistory() }
