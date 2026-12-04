@@ -1,3 +1,8 @@
+# Compila o app num Mac da nuvem do GitHub, gera o .ipa (sem assinatura) e
+# publica uma Release com a versão. O Sideloadly assina na hora de instalar.
+#
+# Roda sozinho a cada push na branch main, ou manualmente em:
+#   Actions > Build IPA > Run workflow
 name: Build IPA
 
 on:
@@ -5,12 +10,22 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write   # para criar a Release com o .ipa
+
 jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+
+      - name: Ler versão
+        run: |
+          VERSION=$(grep -E '^\s*MARKETING_VERSION:' project.yml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD=${{ github.run_number }}" >> "$GITHUB_ENV"
+          echo "Versão $VERSION, build ${{ github.run_number }}"
 
       - name: Gerar projeto Xcode
         run: |
@@ -38,17 +53,35 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            CURRENT_PROJECT_VERSION="$BUILD" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" | tail -n 80
 
       - name: Empacotar .ipa
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/SmartGuideReader.app Payload/
-          zip -qry SmartGuideReader.ipa Payload
-          ls -lh SmartGuideReader.ipa
+          IPA="SmartGuideReader-$VERSION-b$BUILD.ipa"
+          zip -qry "$IPA" Payload
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          ls -lh "$IPA"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SmartGuideReader-ipa
-          path: SmartGuideReader.ipa
+          name: SmartGuideReader-${{ env.VERSION }}-b${{ env.BUILD }}
+          path: ${{ env.IPA }}
           retention-days: 30
+
+      - name: Publicar Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Notas: a seção desta versão no CHANGELOG.md
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" {on=1; next}
+            on && /^## \[/ {exit}
+            on {print}
+          ' CHANGELOG.md > notes.md || true
+          [ -s notes.md ] || echo "Build automático." > notes.md
+          gh release create "v$VERSION-b$BUILD" "$IPA" \
+            --title "SmartGuide $VERSION (build $BUILD)" \
+            --notes-file notes.md
