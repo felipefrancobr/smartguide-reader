@@ -124,6 +124,7 @@ struct SensorAnnunciation: Equatable, Codable {
     /// espera o app gravar a hora atual no Session Start Time (ativação).
     var timeSyncRequired: Bool { bits & (1 << 8) != 0 }
     var sensorMalfunction: Bool { bits & 0x08 != 0 }
+    var calibrationRequired: Bool { bits & (1 << 11) != 0 }
 
     /// Bits que indicam problema de verdade ("Calibração não permitida" é o
     /// estado normal de um SmartGuide em uso e não é tratado como problema).
@@ -289,48 +290,9 @@ enum CGMCommand {
     /// SOCP "Get CGM Communication Interval" (só leitura, como o Juggluco faz
     /// no primeiro pareamento). Resposta esperada: 03 05 7D 8D (= 5 minutos).
     static let socpGetCommunicationInterval: [UInt8] = withCRC([0x02])
-
-    /// SOCP "Start Session" (0x1A). Inicia a sessão de 14 dias do sensor.
-    /// É o que o app oficial faz na ativação. Resposta esperada: 1C 1A 01 + CRC.
-    static let socpStartSession: [UInt8] = withCRC([0x1A])
-
-    /// Valor para gravar no Session Start Time (0x2AAA): hora atual em UTC,
-    /// fuso 0 e horário de verão "desconhecido" (0xFF), no mesmo formato que o
-    /// app oficial grava (ver captura nos testes), + E2E-CRC.
-    static func sessionStartTimeWrite(_ date: Date) -> [UInt8] {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "UTC")!
-        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-        let y = UInt16(c.year!)
-        return withCRC([UInt8(y & 0xFF), UInt8(y >> 8), UInt8(c.month!), UInt8(c.day!),
-                        UInt8(c.hour!), UInt8(c.minute!), UInt8(c.second!), 0x00, 0xFF])
-    }
 }
 
-/// Resposta do SOCP: 1C <opcode pedido> <código> [CRC]. 0x01 = sucesso.
-struct SOCPResponse: Equatable {
-    let requestOpcode: UInt8
-    let code: UInt8
-    var success: Bool { code == 0x01 }
-
-    init?(_ v: [UInt8]) {
-        guard v.count >= 3, v[0] == 0x1C else { return nil }
-        requestOpcode = v[1]; code = v[2]
-    }
-
-    var codeDescription: String {
-        switch code {
-        case 0x01: return "sucesso"
-        case 0x02: return "comando não suportado"
-        case 0x03: return "parâmetro inválido"
-        case 0x04: return "procedimento não concluído"
-        case 0x05: return "parâmetro fora da faixa"
-        default: return "código \(code)"
-        }
-    }
-}
-
-/// Datas de início antes de 2020 = sessão nunca ativada (o sensor devolve ano 0).
+/// Datas de início antes de 2020 = sessão nunca ativada no app oficial (o sensor devolve ano 0).
 func isPlausibleSessionStart(_ d: Date) -> Bool {
     d > Date(timeIntervalSince1970: 1_577_836_800)   // 2020-01-01
 }

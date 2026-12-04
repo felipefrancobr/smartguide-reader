@@ -109,3 +109,17 @@ Se depois vocês quiserem voltar ao mySugr, faça o caminho inverso: esqueça o 
 - Os alarmes **não tocam com o iPhone no Silencioso ou no Foco**.
   Não use o app como único alarme de hipoglicemia, principalmente à noite.
 - **Confirme com o glicosímetro antes de qualquer decisão de tratamento.**
+
+---
+
+## Parte 5 — Atualizar para uma versão nova do app
+
+1. No GitHub, na página inicial do repositório: **Add file → Upload files** e arraste
+   os arquivos/pastas novos (mesmos nomes substituem os antigos) → **Commit changes**.
+2. Se o arquivo `.github/workflows/build-ipa.yml` mudou: abra-o no GitHub, clique no
+   lápis ✏️, apague tudo, cole o conteúdo novo e **Commit changes**.
+3. Em **Actions**, espere o build ficar verde.
+4. Baixe o `.ipa` em **Releases** (coluna da direita da página inicial do repositório).
+   Cada versão fica guardada lá com o nome `SmartGuideReader-<versão>-b<build>.ipa`.
+5. No Sideloadly, instale **por cima** (sem apagar o app). Leituras e pareamento são mantidos.
+6. Confira a versão em **Ajustes > Sobre** no app.

@@ -1,8 +1,10 @@
 //  SensorManager.swift
 //  Conexão BLE com o Accu-Chek SmartGuide via CoreBluetooth.
 //
-//  Sequência (espelha o que o Juggluco e o mySugr fazem; o app nunca escreve
-//  calibração nem altera configurações do sensor):
+//  O app é SÓ LEITURA: nunca ativa o sensor, nunca calibra, nunca muda
+//  configurações. Ativação e calibração são feitas no app oficial (mySugr).
+//
+//  Sequência (espelha o que o Juggluco faz):
 //    1. conectar -> descobrir serviço 0x181F
 //    2. ativar notify em CGM Measurement (2AA7)
 //       -> característica criptografada: o iOS mostra o diálogo de pareamento;
@@ -27,17 +29,24 @@ final class SensorManager: NSObject, ObservableObject {
         case pairing          // aguardando PIN / criptografia
         case connected        // recebendo leituras
         case waiting          // conexão pendente (sensor fora de alcance)
+        case noSensor         // nenhum sensor salvo
     }
 
     @Published private(set) var state: State = .starting
     @Published private(set) var sensorName: String?
     @Published private(set) var sessionStart: Date?
     @Published private(set) var sessionHours: Int?
+    /// Minutos de sessão informados pelo sensor (status ou última leitura).
+    @Published private(set) var sessionMinutes: Int?
     @Published private(set) var lastStatus: SensorAnnunciation?
+    /// Último pacote recebido do sensor (mesmo sem valor de glicose).
+    @Published private(set) var lastPacketAt: Date?
+    /// Intensidade do sinal (dBm). Perto de -50 é ótimo; abaixo de -90 é fraco.
+    @Published private(set) var rssi: Int?
+    @Published private(set) var connectedSince: Date?
+    /// Sensor conectado mas nunca ativado no app oficial.
+    @Published private(set) var notActivated = false
     @Published private(set) var log: [String] = []
-    /// Sensor nunca ativado (sessão sem hora / "sincronização de hora necessária").
-    @Published private(set) var needsActivation = false
-    @Published private(set) var activating = false
 
     let store: GlucoseStore
     let alerts: Alerts
@@ -63,6 +72,27 @@ final class SensorManager: NSObject, ObservableObject {
                                    options: [CBCentralManagerOptionRestoreIdentifierKey: restoreId])
     }
 
+    // MARK: Estado para a interface
+
+    var hasSavedSensor: Bool { UserDefaults.standard.string(forKey: savedIdKey) != nil }
+
+    /// Aquecimento: o sensor manda o bit de "falha" sem valor de glicose na
+    /// primeira ~1 h depois de ativado.
+    var warmingUp: Bool {
+        guard let st = lastStatus, st.sensorMalfunction else { return false }
+        return (sessionMinutes ?? 0) < 90
+    }
+
+    var calibrationNeeded: Bool { lastStatus?.calibrationRequired ?? false }
+
+    /// Avisos do sensor em linguagem simples (sem o "calibração não permitida",
+    /// que é o estado normal).
+    var friendlyWarnings: [String] {
+        guard let st = lastStatus else { return [] }
+        if warmingUp { return ["Aquecendo: as leituras começam ~1 h após a ativação"] }
+        return st.descriptions.filter { $0 != "Calibração não permitida" && $0 != "Sincronização de hora necessária" }
+    }
+
     // MARK: Ações da interface
 
     /// Procura um sensor novo (anuncia como "AC-<série>").
@@ -77,37 +107,34 @@ final class SensorManager: NSObject, ObservableObject {
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
     }
 
+    /// Botão "Reconectar": derruba e refaz a conexão com o sensor salvo.
+    func reconnect() {
+        guard central.state == .poweredOn else { note("Bluetooth desligado"); return }
+        note("Reconectando…")
+        if let p = peripheral {
+            central.cancelPeripheralConnection(p)   // didDisconnect chama connect() de novo
+            if p.state == .disconnected { connect(p) }
+        } else {
+            connectSaved()
+        }
+    }
+
     func forget() {
         central.stopScan()
         if let p = peripheral { central.cancelPeripheralConnection(p) }
         peripheral = nil
         chars = [:]
         sessionStart = nil
+        sessionMinutes = nil
+        lastStatus = nil
+        notActivated = false
+        connectedSince = nil
+        rssi = nil
         UserDefaults.standard.removeObject(forKey: savedIdKey)
         UserDefaults.standard.removeObject(forKey: savedNameKey)
         sensorName = nil
+        state = .noSensor
         note("Sensor esquecido. Se o pareamento der erro, apague também o \"AC-…\" em Ajustes > Bluetooth.")
-    }
-
-    /// Ativa um sensor novo sem o app oficial, seguindo o padrão Bluetooth CGMS:
-    ///   1. SOCP Start Session (0x1A)
-    ///   2. grava a hora atual em Session Start Time (0x2AAA)
-    ///   3. relê status e hora de início
-    /// Não envia calibração.
-    func activateSensor() {
-        guard let p = peripheral, let socp = chars[CGMUUID.socp], chars[CGMUUID.sessionStartTime] != nil else {
-            note("Ativação: sensor não conectado"); return
-        }
-        activating = true
-        note("Ativação 1/2: Start Session → \(hex(CGMCommand.socpStartSession))")
-        p.writeValue(Data(CGMCommand.socpStartSession), for: socp, type: .withResponse)
-    }
-
-    private func writeSessionStartTime(_ p: CBPeripheral) {
-        guard let c = chars[CGMUUID.sessionStartTime] else { activating = false; return }
-        let v = CGMCommand.sessionStartTimeWrite(Date())
-        note("Ativação 2/2: hora atual → \(hex(v))")
-        p.writeValue(Data(v), for: c, type: .withResponse)
     }
 
     /// Baixa de novo todo o histórico guardado no sensor (~8 h).
@@ -125,7 +152,7 @@ final class SensorManager: NSObject, ObservableObject {
         guard let s = UserDefaults.standard.string(forKey: savedIdKey),
               let id = UUID(uuidString: s),
               let p = central.retrievePeripherals(withIdentifiers: [id]).first else {
-            state = .waiting
+            state = .noSensor
             note("Nenhum sensor salvo. Toque em \"Parear sensor\".")
             return
         }
@@ -156,7 +183,7 @@ final class SensorManager: NSObject, ObservableObject {
 
     // MARK: Processamento
 
-    private func handleMeasurement(_ value: [UInt8]) {
+    private func handleMeasurement(_ value: [UInt8], live: Bool) {
         do {
             let records = try parseMeasurements(value)
             for m in records {
@@ -164,8 +191,13 @@ final class SensorManager: NSObject, ObservableObject {
                     note("Leitura descartada: CRC inválido \(hex(m.raw))")
                     continue
                 }
+                // Leituras ao vivo atualizam o status (aquecimento, calibração…).
+                if live, m == records.last {
+                    lastStatus = m.annunciation
+                    sessionMinutes = Int(m.timeOffsetMinutes)
+                }
                 if m.glucoseMgDl.isNaN {
-                    note("Sem valor (aquecimento/erro do sensor): \(m.annunciation.descriptions.joined(separator: ", "))")
+                    note("Sem valor: \(m.annunciation.descriptions.joined(separator: ", ")) · \(m.timeOffsetMinutes) min")
                     continue
                 }
                 guard let start = sessionStart else { pending.append(m); continue }
@@ -187,9 +219,9 @@ final class SensorManager: NSObject, ObservableObject {
 
     private func note(_ s: String) {
         let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
+        f.dateFormat = "dd/MM HH:mm:ss"
         log.append("\(f.string(from: Date()))  \(s)")
-        if log.count > 300 { log.removeFirst(log.count - 300) }
+        if log.count > 500 { log.removeFirst(log.count - 500) }
     }
 }
 
@@ -218,7 +250,7 @@ extension SensorManager: CBCentralManagerDelegate {
                 } else {
                     connectSaved()
                 }
-            case .poweredOff: state = .bluetoothOff
+            case .poweredOff: state = .bluetoothOff; connectedSince = nil
             case .unauthorized: state = .unauthorized
             default: break
             }
@@ -242,6 +274,10 @@ extension SensorManager: CBCentralManagerDelegate {
         MainActor.assumeIsolated {
             note("Conectado")
             UserDefaults.standard.set(p.identifier.uuidString, forKey: savedIdKey)
+            if sensorName == nil, let n = p.name {
+                sensorName = n
+                UserDefaults.standard.set(n, forKey: savedNameKey)
+            }
             state = .pairing
             p.discoverServices([CGMUUID.service])
         }
@@ -261,6 +297,8 @@ extension SensorManager: CBCentralManagerDelegate {
             note("Desconectado: \(error?.localizedDescription ?? "ok"). Aguardando o sensor…")
             chars = [:]
             backfillRunning = false
+            connectedSince = nil
+            rssi = nil
             state = .waiting
             connect(p)
         }
@@ -313,8 +351,16 @@ extension SensorManager: CBPeripheralDelegate {
 
     private func readInfo(_ p: CBPeripheral) {
         state = .connected
+        connectedSince = Date()
+        p.readRSSI()
         for u in [CGMUUID.feature, CGMUUID.status, CGMUUID.sessionRunTime, CGMUUID.sessionStartTime] {
             if let c = chars[u] { p.readValue(for: c) }
+        }
+    }
+
+    nonisolated func peripheral(_ p: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        MainActor.assumeIsolated {
+            if error == nil { rssi = RSSI.intValue }
         }
     }
 
@@ -324,21 +370,25 @@ extension SensorManager: CBPeripheralDelegate {
             if let error { note("Leitura \(c.uuid) falhou: \(error.localizedDescription)"); return }
             switch c.uuid {
             case CGMUUID.measurement:
-                handleMeasurement(bytes)
+                // Notificação ao vivo, ou registro do histórico se o RACP estiver rodando.
+                lastPacketAt = Date()
+                if state != .connected { state = .connected }
+                p.readRSSI()
+                handleMeasurement(bytes, live: !backfillRunning)
 
             case CGMUUID.sessionStartTime:
                 do {
                     let s = try parseSessionStartTime(bytes)
-                    note("Início da sessão: \(hex(bytes)) = \(s.utc) (CRC \(s.crcValid.map { $0 ? "ok" : "inválido" } ?? "-"))")
+                    note("Início da sessão: \(s.utc) (CRC \(s.crcValid.map { $0 ? "ok" : "inválido" } ?? "-"))")
                     guard isPlausibleSessionStart(s.utc) else {
-                        // Sensor nunca ativado: as leituras ficam na fila até a ativação.
+                        // Sensor nunca ativado no app oficial: guarda as leituras na fila.
                         sessionStart = nil
-                        needsActivation = true
-                        note("Sensor ainda não ativado. Toque em \"Ativar sensor\".")
+                        notActivated = true
+                        note("Sensor não ativado. Ative pelo mySugr e depois reconecte aqui.")
                         return
                     }
+                    notActivated = false
                     sessionStart = s.utc
-                    needsActivation = lastStatus?.timeSyncRequired ?? false
                     let queued = pending; pending = []
                     queued.forEach { ingest($0, start: s.utc) }
                     // 5. comando só-leitura (igual ao Juggluco); 6. histórico
@@ -354,7 +404,7 @@ extension SensorManager: CBPeripheralDelegate {
             case CGMUUID.status:
                 if let s = try? parseStatus(bytes) {
                     lastStatus = s.annunciation
-                    if s.annunciation.timeSyncRequired || s.annunciation.sessionStopped { needsActivation = true }
+                    sessionMinutes = Int(s.timeOffsetMinutes)
                     note("Status: \(s.annunciation.descriptions.isEmpty ? "OK" : s.annunciation.descriptions.joined(separator: ", ")) · \(s.timeOffsetMinutes) min de sessão")
                 }
 
@@ -373,13 +423,7 @@ extension SensorManager: CBPeripheralDelegate {
                 backfillRunning = false
 
             case CGMUUID.socp:
-                if let r = SOCPResponse(bytes), r.requestOpcode == 0x1A {
-                    note("Start Session: \(r.codeDescription) (\(hex(bytes)))")
-                    // Mesmo se o sensor já tinha sessão iniciada, gravamos a hora.
-                    if activating { writeSessionStartTime(p) }
-                } else {
-                    note("SOCP: \(hex(bytes))")   // 03 05 7D 8D = intervalo de 5 min
-                }
+                note("SOCP: \(hex(bytes))")   // 03 05 7D 8D = intervalo de 5 min
 
             default: break
             }
@@ -391,15 +435,6 @@ extension SensorManager: CBPeripheralDelegate {
             if let error {
                 note("Escrita \(c.uuid) falhou: \(error.localizedDescription)")
                 if c.uuid == CGMUUID.racp { backfillRunning = false }
-                if c.uuid == CGMUUID.sessionStartTime || c.uuid == CGMUUID.socp { activating = false }
-                return
-            }
-            if c.uuid == CGMUUID.sessionStartTime {
-                note("Hora gravada no sensor. Relendo status…")
-                activating = false
-                for u in [CGMUUID.status, CGMUUID.sessionRunTime, CGMUUID.sessionStartTime] {
-                    if let ch = chars[u] { p.readValue(for: ch) }
-                }
             }
         }
     }

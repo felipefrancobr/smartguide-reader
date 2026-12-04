@@ -1,4 +1,8 @@
 # Definição do projeto Xcode para o XcodeGen (gerado na nuvem pelo GitHub Actions).
+#
+# VERSÃO DO APP: mude só a linha MARKETING_VERSION abaixo a cada atualização
+# (e registre a mudança no CHANGELOG.md). O número do build é automático
+# (número da execução no GitHub Actions).
 name: SmartGuideReader
 options:
   bundleIdPrefix: br.local
@@ -7,7 +11,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0"
+    MARKETING_VERSION: "1.1.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
   SmartGuideReader:
@@ -18,6 +22,8 @@ targets:
       path: SmartGuideReader/Info.plist
       properties:
         CFBundleDisplayName: SmartGuide
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSBluetoothAlwaysUsageDescription: "Ler o sensor de glicose Accu-Chek SmartGuide."
@@ -26,6 +32,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: br.local.smartguidereader
         TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
   SmartGuideReaderTests:
     type: bundle.unit-test
     platform: iOS
